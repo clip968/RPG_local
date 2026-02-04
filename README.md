@@ -29,8 +29,10 @@ Unzip this folder somewhere, then:
 # Paste /tmp/deep_prompt.txt into Codex (or any LLM), get back STRICT JSON, then store:
 cat deep.json | ./rpg.py --repo /path/to/your/repo set-deep 12345 --validate-json
 
-# 6) Incremental updates (git diff)
+# 6) Incremental updates (commits + working tree)
 ./rpg.py --repo /path/to/your/repo update
+# If you want commits only:
+./rpg.py --repo /path/to/your/repo update --commits-only
 ```
 
 ## Notes
@@ -39,8 +41,15 @@ cat deep.json | ./rpg.py --repo /path/to/your/repo set-deep 12345 --validate-jso
 - JS/TS: best-effort relative import/require dependency edges (head-of-file scan).
 - Other languages: currently indexed as files only (no function nodes yet).
 - Ignore dirs and file extensions are configurable via CLI flags.
+- Build prunes stale nodes/edges and preserves deep summaries when code_hash + prompt_ver are unchanged.
 
 This is an MVP. Next steps typically:
 - Add tree-sitter for more languages and better symbol ranges.
 - Add embedding-based search + clustering to create semantic "feature" groups.
 - Add git hook integration for auto-update.
+
+## Tests
+
+```bash
+python3 -m unittest -v
+```

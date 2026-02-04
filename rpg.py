@@ -95,7 +95,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts_nodes USING fts5(
 """
 
 def utcnow_iso() -> str:
-    return _dt.datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+def _safe_symbol(sym: Optional[str]) -> str:
+    return sym or ""
 
 def sha1_bytes(b: bytes) -> str:
     return hashlib.sha1(b).hexdigest()
@@ -232,7 +235,17 @@ class RPGDB:
             params.append(path_prefix.rstrip("/") + "%")
         sql += " ORDER BY score LIMIT ?"
         params.append(k)
-        return list(self.conn.execute(sql, params).fetchall())
+        try:
+            return list(self.conn.execute(sql, params).fetchall())
+        except sqlite3.OperationalError as e:
+            msg = str(e).lower()
+            if "fts5" not in msg or "syntax" not in msg:
+                raise
+            safe = query.replace('"', " ").strip()
+            if not safe:
+                return []
+            params[0] = f'"{safe}"'
+            return list(self.conn.execute(sql, params).fetchall())
 
     def get_node(self, node_id: int) -> Optional[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM nodes WHERE id=?", (node_id,)).fetchone()
@@ -266,6 +279,24 @@ class RPGDB:
             if not frontier:
                 break
         return edges_out
+
+def _preserve_deep_if_unchanged(db: RPGDB, node: Dict[str, Any], prompt_ver: str) -> Dict[str, Any]:
+    kind = node.get("kind")
+    path = node.get("path")
+    symbol = _safe_symbol(node.get("symbol"))
+    row = db.conn.execute(
+        "SELECT code_hash, prompt_ver FROM nodes WHERE kind=? AND path=? AND COALESCE(symbol,'')=?",
+        (kind, path, symbol),
+    ).fetchone()
+    if row and str(row["code_hash"]) == str(node.get("code_hash")) and str(row["prompt_ver"]) == str(prompt_ver):
+        node.pop("deep_summary", None)
+        node.pop("deep_updated_at", None)
+        node.pop("model_id", None)
+    return node
+
+def _db_has_nodes(db: RPGDB) -> bool:
+    row = db.conn.execute("SELECT 1 FROM nodes LIMIT 1").fetchone()
+    return row is not None
 
 # -------------------------
 # Indexing helpers
@@ -559,28 +590,85 @@ def git_head(repo: Path) -> Optional[str]:
     except Exception:
         return None
 
+def _parse_name_status_z(data: bytes) -> List[Tuple[str, str]]:
+    if not data:
+        return []
+    parts = data.decode(errors="ignore").split("\0")
+    changes: List[Tuple[str, str]] = []
+    i = 0
+    while i < len(parts):
+        st = parts[i]
+        if not st:
+            break
+        i += 1
+        if st.startswith(("R", "C")):
+            if i + 1 >= len(parts):
+                break
+            old = parts[i]
+            new = parts[i + 1]
+            i += 2
+            if old:
+                changes.append(("D", old))
+            if new:
+                changes.append(("A", new))
+        else:
+            if i >= len(parts):
+                break
+            path = parts[i]
+            i += 1
+            if path:
+                changes.append((st, path))
+    return changes
+
 def git_changed_files(repo: Path, base: str, head: str) -> List[Tuple[str, str]]:
     """
     Return list of (status, path) for changes between base..head.
     status is one of A/M/D/R etc (best-effort).
     """
     try:
-        out = subprocess.check_output(["git", "-C", str(repo), "diff", "--name-status", f"{base}..{head}"]).decode()
+        out = subprocess.check_output(["git", "-C", str(repo), "diff", "--name-status", "-z", f"{base}..{head}"])
     except Exception:
         return []
-    changes = []
-    for line in out.splitlines():
-        if not line.strip():
-            continue
-        parts = line.split("\t")
-        st = parts[0].strip()
-        if st.startswith("R") and len(parts) >= 3:
-            # rename: R100 old new
-            changes.append(("D", parts[1]))
-            changes.append(("A", parts[2]))
-        elif len(parts) >= 2:
-            changes.append((st, parts[1]))
+    return _parse_name_status_z(out)
+
+def git_worktree_changes(repo: Path) -> List[Tuple[str, str]]:
+    changes: List[Tuple[str, str]] = []
+    try:
+        out = subprocess.check_output(["git", "-C", str(repo), "diff", "--name-status", "-z"])
+        changes.extend(_parse_name_status_z(out))
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["git", "-C", str(repo), "diff", "--cached", "--name-status", "-z"])
+        changes.extend(_parse_name_status_z(out))
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard", "-z"])
+        parts = out.decode(errors="ignore").split("\0")
+        for p in parts:
+            if p:
+                changes.append(("A", p))
+    except Exception:
+        pass
     return changes
+
+def merge_changes(base: List[Tuple[str, str]], overlay: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    by_path: Dict[str, str] = {}
+    order: List[str] = []
+
+    def add(st: str, p: str):
+        if p in by_path:
+            by_path[p] = st
+            return
+        by_path[p] = st
+        order.append(p)
+
+    for st, p in base:
+        add(st, p)
+    for st, p in overlay:
+        add(st, p)
+    return [(by_path[p], p) for p in order]
 
 def build_full(cfg: BuildConfig):
     ensure_rpg_dir(cfg.repo)
@@ -596,6 +684,18 @@ def build_full(cfg: BuildConfig):
     head = git_head(cfg.repo)
     if head:
         db.set_meta("git_head", head)
+
+    # Reset edges to avoid stale links
+    db.conn.execute("DELETE FROM edges")
+    # Track nodes seen in this build to prune stale nodes afterward
+    db.conn.execute("CREATE TEMP TABLE IF NOT EXISTS seen_nodes(kind TEXT NOT NULL, path TEXT NOT NULL, symbol TEXT NOT NULL, PRIMARY KEY(kind,path,symbol))")
+    db.conn.execute("DELETE FROM seen_nodes")
+
+    def mark_seen(kind: str, path: str, symbol: Optional[str]):
+        db.conn.execute(
+            "INSERT OR IGNORE INTO seen_nodes(kind, path, symbol) VALUES(?,?,?)",
+            (kind, path, _safe_symbol(symbol)),
+        )
 
     # Index dirs and files
     # 1) Create dir nodes (including root and any dir encountered)
@@ -622,7 +722,9 @@ def build_full(cfg: BuildConfig):
             "model_id": None,
             "meta_json": json.dumps({}),
         }
+        node = _preserve_deep_if_unchanged(db, node, cfg.prompt_ver)
         nid = db.upsert_node(node)
+        mark_seen(node["kind"], node["path"], node.get("symbol"))
         dir_nodes[p] = nid
         return nid
 
@@ -661,7 +763,9 @@ def build_full(cfg: BuildConfig):
             "model_id": None,
             "meta_json": json.dumps({"size": fp.stat().st_size}),
         }
+        file_node = _preserve_deep_if_unchanged(db, file_node, cfg.prompt_ver)
         file_id = db.upsert_node(file_node)
+        mark_seen(file_node["kind"], file_node["path"], file_node.get("symbol"))
         file_id_by_rel[rel] = file_id
 
         # Ensure dir nodes up the chain and feature edges
@@ -703,7 +807,9 @@ def build_full(cfg: BuildConfig):
                     "model_id": None,
                     "meta_json": json.dumps({}),
                 }
+                n = _preserve_deep_if_unchanged(db, n, cfg.prompt_ver)
                 cid = db.upsert_node(n)
+                mark_seen(n["kind"], n["path"], n.get("symbol"))
                 db.add_edge(file_id, cid, "feature", {"owner": rel})
 
     # 3) Dir summaries (shallow) batch: aggregate child summaries
@@ -755,6 +861,18 @@ def build_full(cfg: BuildConfig):
         else:
             continue
 
+    # Prune stale nodes not seen in this build
+    db.conn.execute("""
+        DELETE FROM nodes
+        WHERE NOT EXISTS (
+            SELECT 1 FROM seen_nodes s
+            WHERE s.kind = nodes.kind
+              AND s.path = nodes.path
+              AND s.symbol = COALESCE(nodes.symbol,'')
+        )
+    """)
+    db.conn.execute("DELETE FROM fts_nodes WHERE rowid NOT IN (SELECT id FROM nodes)")
+
     db.conn.commit()
     db.close()
 
@@ -765,20 +883,24 @@ def reindex_file(cfg: BuildConfig, db: RPGDB, rel: str):
     lang = guess_lang(fp)
     code_hash = file_sha1(fp)
 
+    shallow = ""
+    keywords = ""
+    child_nodes: List[Dict[str, Any]] = []
+    if lang == "python":
+        shallow, keywords, child_nodes, _ = extract_shallow_python(fp)
+        if not shallow and not keywords and not child_nodes:
+            # Fallback if Python parse failed
+            shallow, keywords, _ = extract_shallow_generic(fp)
+            child_nodes = []
+    else:
+        shallow, keywords, _ = extract_shallow_generic(fp)
+
     # Delete existing nodes for this file path (file + python symbols)
     # Nodes store path=rel for file and for children; so delete nodes where path == rel (exact)
     ids = [int(r["id"]) for r in db.conn.execute("SELECT id FROM nodes WHERE path=?", (rel,)).fetchall()]
     for nid in ids:
         db.conn.execute("DELETE FROM fts_nodes WHERE rowid=?", (nid,))
     db.conn.execute("DELETE FROM nodes WHERE path=?", (rel,))
-
-    shallow = ""
-    keywords = ""
-    child_nodes: List[Dict[str, Any]] = []
-    if lang == "python":
-        shallow, keywords, child_nodes, _ = extract_shallow_python(fp)
-    else:
-        shallow, keywords, _ = extract_shallow_generic(fp)
 
     file_node = {
         "kind": "file",
@@ -897,7 +1019,7 @@ def reindex_file(cfg: BuildConfig, db: RPGDB, rel: str):
             if row:
                 db.add_edge(file_id, int(row["id"]), "dep", {"via": "import"})
 
-def update_incremental(cfg: BuildConfig, base_ref: Optional[str], head_ref: Optional[str]):
+def update_incremental(cfg: BuildConfig, base_ref: Optional[str], head_ref: Optional[str], commits_only: bool = False):
     ensure_rpg_dir(cfg.repo)
     db = RPGDB(cfg.db_path)
     db.init_schema()
@@ -910,7 +1032,11 @@ def update_incremental(cfg: BuildConfig, base_ref: Optional[str], head_ref: Opti
         build_full(cfg)
         return
 
-    changes = git_changed_files(cfg.repo, base, head)
+    commit_changes = git_changed_files(cfg.repo, base, head)
+    worktree_changes: List[Tuple[str, str]] = []
+    if not commits_only:
+        worktree_changes = git_worktree_changes(cfg.repo)
+    changes = merge_changes(commit_changes, worktree_changes)
     if not changes:
         print("No changes detected.")
         db.set_meta("git_head", head)
@@ -968,7 +1094,10 @@ def update_incremental(cfg: BuildConfig, base_ref: Optional[str], head_ref: Opti
     db.set_meta("updated_at", utcnow_iso())
     db.conn.commit()
     db.close()
-    print(f"Updated index from {base[:8]}..{head[:8]} with {len(changes)} file change(s).")
+    summary = f"Updated index from {base[:8]}..{head[:8]} with {len(changes)} file change(s)."
+    if not commits_only:
+        summary += f" (commits: {len(commit_changes)}, worktree: {len(worktree_changes)})"
+    print(summary)
 
 # -------------------------
 # Deep summary helpers
@@ -1022,6 +1151,7 @@ def needs_deep(node: sqlite3.Row, prompt_ver: str) -> bool:
 
 def load_cfg(args) -> BuildConfig:
     repo = Path(args.repo).resolve()
+    ensure_rpg_dir(repo)
     db_path = ensure_db_path(repo, Path(args.db) if getattr(args, "db", None) else None)
     return BuildConfig(
         repo=repo,
@@ -1041,7 +1171,16 @@ def cmd_search(args):
     cfg = load_cfg(args)
     db = RPGDB(cfg.db_path)
     db.init_schema()
-    rows = db.search(args.query, k=args.k, kind_filter=args.kind, path_prefix=args.path_prefix)
+    if not _db_has_nodes(db):
+        print("Index is empty. Run: tools/rpg build")
+        db.close()
+        return
+    try:
+        rows = db.search(args.query, k=args.k, kind_filter=args.kind, path_prefix=args.path_prefix)
+    except sqlite3.OperationalError:
+        print('FTS query syntax error. Try quoting your query like "..."')
+        db.close()
+        return
     if args.json:
         out = []
         for r in rows:
@@ -1073,6 +1212,10 @@ def cmd_fetch(args):
     cfg = load_cfg(args)
     db = RPGDB(cfg.db_path)
     db.init_schema()
+    if not _db_has_nodes(db):
+        print("Index is empty. Run: tools/rpg build")
+        db.close()
+        return
     node = db.get_node(args.id)
     if not node:
         print("Node not found.")
@@ -1101,6 +1244,10 @@ def cmd_explore(args):
     cfg = load_cfg(args)
     db = RPGDB(cfg.db_path)
     db.init_schema()
+    if not _db_has_nodes(db):
+        print("Index is empty. Run: tools/rpg build")
+        db.close()
+        return
     node = db.get_node(args.id)
     if not node:
         print("Node not found.")
@@ -1196,7 +1343,7 @@ def cmd_ensure_deep(args):
 
 def cmd_update(args):
     cfg = load_cfg(args)
-    update_incremental(cfg, base_ref=args.base, head_ref=args.head)
+    update_incremental(cfg, base_ref=args.base, head_ref=args.head, commits_only=args.commits_only)
 
 def make_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="rpg", description="Local repo index (hybrid summaries)")
@@ -1254,6 +1401,7 @@ def make_parser() -> argparse.ArgumentParser:
     u = sub.add_parser("update", help="Incremental update using git diff (base..head)")
     u.add_argument("--base", default=None, help="Base git ref/commit (default: last indexed HEAD)")
     u.add_argument("--head", default=None, help="Head git ref/commit (default: current HEAD)")
+    u.add_argument("--commits-only", action="store_true", help="Only use git commits (ignore working tree)")
     u.set_defaults(func=cmd_update)
 
     return p

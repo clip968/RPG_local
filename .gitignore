@@ -1,3 +1,4 @@
 .rpg/
 tools/
 docs/
+__pycache__/
