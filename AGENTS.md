@@ -5,10 +5,10 @@ When locating code, understanding flows, or making changes:
 - Use the local RPG index first.
 
 Required workflow:
-1) tools/rpg search "<keywords>" --k 20
-2) tools/rpg fetch <id> --context 220
-3) tools/rpg explore <id> --edge-kind dep --direction out --depth 2
-   (use --direction in to find callers)
+1) tools/rpg search "<keywords>" --k 30
+2) tools/rpg fetch <id> --context 300
+3) (Recommended) tools/rpg explore <id> --edge-kind dep --direction out --depth 2
+   Use --direction in to find callers when needed.
 4) After code changes: tools/rpg update
 
 Hybrid summaries:
@@ -23,4 +23,3 @@ Hybrid summaries:
 Before finishing a task that changes code:
 1) run `tools/rpg update`
 2) re-run at least one `tools/rpg search` and `tools/rpg fetch` to confirm affected areas
-
